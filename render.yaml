@@ -1,19 +1,15 @@
+
 services:
   - type: web
     name: numberx-bot
     runtime: python
-    plan: starter
+    plan: free
 
     buildCommand: pip install -r requirements.txt
 
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
 
     healthCheckPath: /
-
-    disk:
-      name: numberx-data
-      mountPath: /var/data
-      sizeGB: 1
 
     envVars:
       - key: TELEGRAM_BOT_TOKEN
@@ -29,4 +25,7 @@ services:
         generateValue: true
 
       - key: DB_PATH
-        value: /var/data/numberx.db
+        value: /tmp/numberx.db
+
+      - key: VNUMBR_BASE_URL
+        value: https://vnumbr.com
