@@ -1,6 +1,8 @@
+
 import os
 
-def required(name):
+
+def required(name: str) -> str:
     value = os.getenv(name, "").strip()
 
     if not value:
@@ -11,20 +13,43 @@ def required(name):
     return value
 
 
+# TOKEN DO BOT TELEGRAM
 BOT_TOKEN = required("TELEGRAM_BOT_TOKEN")
+
+
+# CHAVE PRIVADA DA API VNUMBR
 VNUMBR_API_KEY = required("VNUMBR_API_KEY")
 
-VNUMBR_BASE_URL = "https://vnumbr.com"
 
+# ENDEREÇO BASE DA VNUMBR
+VNUMBR_BASE_URL = os.getenv(
+    "VNUMBR_BASE_URL",
+    "https://vnumbr.com"
+).rstrip("/")
+
+
+# ENDEREÇO PÚBLICO DO RENDER
+PUBLIC_URL = os.getenv(
+    "PUBLIC_URL",
+    ""
+).strip().rstrip("/")
+
+
+# SEGREDO DO WEBHOOK TELEGRAM
 TELEGRAM_WEBHOOK_SECRET = os.getenv(
-    "TELEGRAM_WEBHOOK_SECRET", ""
+    "TELEGRAM_WEBHOOK_SECRET",
+    ""
+).strip()
+
+
+# PORTA DO SERVIDOR
+PORT = int(
+    os.getenv("PORT", "8000")
 )
 
-PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 
-PORT = int(os.getenv("PORT", "8000"))
-
+# BANCO DE DADOS TEMPORÁRIO
 DB_PATH = os.getenv(
     "DB_PATH",
-    "/var/data/numberx.db"
-)
+    "/tmp/numberx.db"
+).strip()
