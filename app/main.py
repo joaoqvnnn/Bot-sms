@@ -1,426 +1,792 @@
-
-import os
 import json
-import hmac
 import logging
-import httpx
+import secrets
+import html
+import hmac
 
-from fastapi import FastAPI, Request, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import (
+    FastAPI,
+    Request,
+    HTTPException
+)
+
+from .config import (
+    TELEGRAM_WEBHOOK_SECRET,
+    PUBLIC_URL
+)
+
+from .store import (
+    init_db,
+    save_user,
+    save_purchase,
+    purchases_for
+)
+
+from .vnumbr import (
+    VNumbr,
+    VNumbrError
+)
+
+from .telegram import (
+    send,
+    edit,
+    answer_callback,
+    call
+)
+
 
 logging.basicConfig(level=logging.INFO)
+
 log = logging.getLogger("numberx")
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TG_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
-VNUMBR_KEY = os.getenv("VNUMBR_API_KEY", "")
+app = FastAPI(
+    title="NUMBERX"
+)
 
-BASE = "https://vnumbr.com"
-TG = f"https://api.telegram.org/bot{BOT_TOKEN}"
+provider = VNumbr()
 
-app = FastAPI(title="NUMBERX")
-
-
-FLAGS = {
-    "BR": "🇧🇷", "US": "🇺🇸", "CA": "🇨🇦",
-    "IL": "🇮🇱", "DE": "🇩🇪", "FR": "🇫🇷",
-    "GB": "🇬🇧", "AU": "🇦🇺", "AR": "🇦🇷",
-    "ES": "🇪🇸", "IT": "🇮🇹", "PT": "🇵🇹",
-    "NL": "🇳🇱", "IN": "🇮🇳", "JP": "🇯🇵",
-    "MX": "🇲🇽", "TR": "🇹🇷", "ZA": "🇿🇦",
-}
+pending = {}
 
 
-async def tg(method, payload):
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.post(f"{TG}/{method}", json=payload)
-        r.raise_for_status()
-        result = r.json()
+HOME = """
+🟦 <b>NUMBERX</b>
 
-        if not result.get("ok"):
-            raise RuntimeError("Erro Telegram")
+Sua central de números dedicados.
 
-        return result.get("result")
+Escolha uma opção:
+"""
 
 
-async def send(chat_id, text, keyboard=None):
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML"
-    }
+def keyboard():
 
-    if keyboard:
-        payload["reply_markup"] = {
-            "inline_keyboard": keyboard
-        }
+    return [
 
-    await tg("sendMessage", payload)
-
-
-async def answer(callback_id):
-    await tg(
-        "answerCallbackQuery",
-        {"callback_query_id": callback_id}
-    )
-
-
-def escape(value):
-    value = str(value)
-    return (
-        value.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
-
-
-async def api_get(endpoint):
-    if not VNUMBR_KEY:
-        raise RuntimeError("API VNumbr não configurada")
-
-    headers = {
-        "Authorization": f"Bearer {VNUMBR_KEY}",
-        "Accept": "application/json"
-    }
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        r = await client.get(
-            BASE + endpoint,
-            headers=headers
-        )
-
-        r.raise_for_status()
-        return r.json()
-
-
-async def get_catalog():
-    result = await api_get("/api/v1/catalog")
-
-    if isinstance(result, list):
-        return result
-
-    return result.get("data", [])
-
-
-def country_flag(code):
-    return FLAGS.get(code.upper(), "🌐")
-
-
-def format_price(plan):
-    return (
-        f'{plan.get("price", "?")} '
-        f'{plan.get("currency", "USD")}'
-    )
-
-
-async def main_menu(chat_id):
-    keyboard = [
         [
-            {"text": "🌍 COMPRAR NÚMERO",
-             "callback_data": "catalog:0"}
+            {
+                "text": "🌍 Catálogo",
+                "callback_data": "catalog"
+            },
+            {
+                "text": "📞 Meus números",
+                "callback_data": "numbers:0"
+            }
         ],
+
         [
-            {"text": "💳 SALDO",
-             "callback_data": "balance"}
-        ],
-        [
-            {"text": "📦 MEUS PEDIDOS",
-             "callback_data": "orders"},
-            {"text": "❓ AJUDA",
-             "callback_data": "help"}
+            {
+                "text": "🧾 Meus pedidos",
+                "callback_data": "orders"
+            },
+            {
+                "text": "ℹ️ Ajuda",
+                "callback_data": "help"
+            }
         ]
+
     ]
 
-    await send(
-        chat_id,
-        "<b>⚡ NUMBERX</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "🌐 <b>VIRTUAL NUMBERS MARKET</b>\n\n"
-        "Bem-vindo à nossa plataforma.\n"
-        "Escolha uma opção abaixo para continuar.",
-        keyboard
+
+def escape_html(value):
+
+    return html.escape(
+        str(value)
     )
 
 
-async def show_catalog(chat_id, page=0):
-    try:
-        data = await get_catalog()
+def compact(value, max_len=3500):
 
-        countries = {}
+    text = json.dumps(
+        value,
+        ensure_ascii=False,
+        indent=2
+    )
 
-        for item in data:
-            code = item.get("countryCode")
-            name = item.get("countryName")
-
-            if code and name:
-                countries[code] = name
-
-        items = sorted(
-            countries.items(),
-            key=lambda x: x[1].lower()
-        )
-
-        per_page = 10
-        total_pages = max(
-            1, (len(items) + per_page - 1) // per_page
-        )
-
-        page = max(0, min(page, total_pages - 1))
-
-        current = items[
-            page * per_page:(page + 1) * per_page
-        ]
-
-        keyboard = []
-
-        for i in range(0, len(current), 2):
-            row = []
-
-            for code, name in current[i:i + 2]:
-                row.append({
-                    "text": f"{country_flag(code)} {name}",
-                    "callback_data": f"country:{code}"
-                })
-
-            keyboard.append(row)
-
-        navigation = []
-
-        if page > 0:
-            navigation.append({
-                "text": "⬅ ANTERIOR",
-                "callback_data": f"catalog:{page - 1}"
-            })
-
-        if page < total_pages - 1:
-            navigation.append({
-                "text": "PRÓXIMA ➡",
-                "callback_data": f"catalog:{page + 1}"
-            })
-
-        if navigation:
-            keyboard.append(navigation)
-
-        keyboard.append([
-            {
-                "text": "🏠 MENU PRINCIPAL",
-                "callback_data": "menu"
-            }
-        ])
-
-        await send(
-            chat_id,
-            "<b>🔎 PAÍSES DISPONÍVEIS</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "🌍 Selecione o país desejado:\n\n"
-            f"📄 Página {page + 1} de {total_pages}",
-            keyboard
-        )
-
-    except Exception:
-        log.exception("Catalog error")
-        await send(
-            chat_id,
-            "❌ Não foi possível carregar os países."
-        )
+    return text[:max_len]
 
 
-async def show_country(chat_id, code):
-    try:
-        data = await get_catalog()
+def find_value(obj, keys):
 
-        plans = [
-            item for item in data
-            if item.get("countryCode", "").upper() == code.upper()
-        ]
+    if isinstance(obj, dict):
 
-        if not plans:
-            await send(chat_id, "Nenhum plano encontrado.")
-            return
+        for key, value in obj.items():
 
-        name = plans[0].get("countryName", code)
+            if (
+                key.lower() in keys
+                and value is not None
+                and not isinstance(value, (dict, list))
+            ):
 
-        keyboard = []
+                return str(value)
 
-        for plan in plans:
-            option = plan.get("subscriptionOption", "")
-            days = plan.get("durationDays", "?")
+        for value in obj.values():
 
-            keyboard.append([{
-                "text": (
-                    f'📱 {option.upper()} · {days} dias · '
-                    f'{format_price(plan)}'
-                ),
-                "callback_data": f"plan:{code}:{option}"
-            }])
+            found = find_value(
+                value,
+                keys
+            )
 
-        keyboard.append([{
-            "text": "⬅ VOLTAR AOS PAÍSES",
-            "callback_data": "catalog:0"
-        }])
+            if found:
+                return found
 
-        await send(
-            chat_id,
-            f"<b>{country_flag(code)} {escape(name)}</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "📦 <b>PLANOS DISPONÍVEIS</b>\n\n"
-            "Escolha a duração desejada:",
-            keyboard
-        )
+    elif isinstance(obj, list):
 
-    except Exception:
-        log.exception("Country error")
-        await send(chat_id, "Erro ao consultar os planos.")
+        for item in obj:
 
+            found = find_value(
+                item,
+                keys
+            )
 
-async def show_plan(chat_id, code, option):
-    try:
-        data = await get_catalog()
+            if found:
+                return found
 
-        matches = [
-            item for item in data
-            if item.get("countryCode", "").upper() == code.upper()
-            and item.get("subscriptionOption") == option
-        ]
-
-        if not matches:
-            await send(chat_id, "Plano não encontrado.")
-            return
-
-        plan = matches[0]
-
-        await send(
-            chat_id,
-            "<b>📋 DETALHES DO PLANO</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f'🌍 País: {escape(plan.get("countryName", ""))}\n'
-            f'📅 Duração: {plan.get("durationDays")} dias\n'
-            f'💰 Preço: {format_price(plan)}\n\n'
-            "ℹ️ Consulta demonstrativa. "
-            "A compra ainda não está habilitada.",
-            [[{
-                "text": "⬅ VOLTAR AOS PLANOS",
-                "callback_data": f"country:{code}"
-            }]]
-        )
-
-    except Exception:
-        log.exception("Plan error")
-        await send(chat_id, "Erro ao consultar o plano.")
-
-
-async def show_balance(chat_id):
-    try:
-        data = await api_get("/api/v1/balance")
-
-        await send(
-            chat_id,
-            "<b>💳 CARTEIRA DO FORNECEDOR</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            f"<pre>{escape(json.dumps(data, indent=2))}</pre>"
-        )
-
-    except Exception:
-        log.exception("Balance error")
-        await send(chat_id, "Não foi possível consultar o saldo.")
-
-
-async def handle(update):
-    message = update.get("message")
-
-    if message:
-        chat_id = message["chat"]["id"]
-        text = (message.get("text") or "").strip()
-
-        if text.startswith("/start"):
-            await main_menu(chat_id)
-
-        elif text.startswith("/catalogo"):
-            await show_catalog(chat_id)
-
-        elif text.startswith("/saldo"):
-            await show_balance(chat_id)
-
-        return
-
-    callback = update.get("callback_query")
-
-    if not callback:
-        return
-
-    chat_id = callback["message"]["chat"]["id"]
-    action = callback.get("data", "")
-
-    await answer(callback["id"])
-
-    if action == "menu":
-        await main_menu(chat_id)
-
-    elif action == "balance":
-        await show_balance(chat_id)
-
-    elif action == "orders":
-        await send(chat_id, "📦 Ainda não existem pedidos.")
-
-    elif action == "help":
-        await send(
-            chat_id,
-            "<b>NUMBERX AJUDA</b>\n\n"
-            "Selecione Comprar Número para consultar "
-            "países e planos disponíveis."
-        )
-
-    elif action.startswith("catalog:"):
-        page = int(action.split(":")[1])
-        await show_catalog(chat_id, page)
-
-    elif action.startswith("country:"):
-        code = action.split(":")[1]
-        await show_country(chat_id, code)
-
-    elif action.startswith("plan:"):
-        _, code, option = action.split(":")
-        await show_plan(chat_id, code, option)
+    return None
 
 
 @app.on_event("startup")
 async def startup():
-    if not BOT_TOKEN or not TG_SECRET:
-        log.warning("Configure as variáveis do Telegram.")
-        return
 
-    url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+    init_db()
 
-    if url:
-        await tg("setWebhook", {
-            "url": f"{url}/telegram/{TG_SECRET}",
-            "secret_token": TG_SECRET,
+    if PUBLIC_URL:
+
+        payload = {
+            "url": (
+                f"{PUBLIC_URL}/telegram/webhook"
+            ),
+
             "allowed_updates": [
                 "message",
                 "callback_query"
             ]
-        })
+        }
+
+        if TELEGRAM_WEBHOOK_SECRET:
+
+            payload["secret_token"] = (
+                TELEGRAM_WEBHOOK_SECRET
+            )
+
+        await call(
+            "setWebhook",
+            payload
+        )
+
+
+@app.on_event("shutdown")
+async def shutdown():
+
+    await provider.close()
 
 
 @app.get("/")
 async def health():
+
     return {
-        "service": "NUMBERX",
-        "status": "online",
-        "mode": "catalog test"
+        "ok": True,
+        "service": "NUMBERX"
     }
 
 
-@app.post("/telegram/{secret}")
-async def webhook(secret: str, request: Request):
-    if not TG_SECRET or not hmac.compare_digest(secret, TG_SECRET):
-        raise HTTPException(status_code=404)
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+
+    if TELEGRAM_WEBHOOK_SECRET:
+
+        supplied = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token",
+            ""
+        )
+
+        if not hmac.compare_digest(
+            supplied,
+            TELEGRAM_WEBHOOK_SECRET
+        ):
+
+            raise HTTPException(
+                status_code=403,
+                detail="Webhook não autorizado"
+            )
 
     update = await request.json()
 
     try:
-        await handle(update)
-    except Exception:
-        log.exception("Update error")
 
-    return JSONResponse({"ok": True})
+        if "message" in update:
+
+            await on_message(
+                update["message"]
+            )
+
+        elif "callback_query" in update:
+
+            await on_callback(
+                update["callback_query"]
+            )
+
+    except Exception:
+
+        log.exception(
+            "Erro processando atualização"
+        )
+
+    return {
+        "ok": True
+    }
+
+
+async def on_message(message):
+
+    chat_id = message["chat"]["id"]
+
+    user = message.get("from", {})
+
+    save_user(user)
+
+    text = (
+        message.get("text") or ""
+    ).strip()
+
+    if text.startswith("/start") or text.startswith("/menu"):
+
+        pending.pop(
+            chat_id,
+            None
+        )
+
+        await send(
+            chat_id,
+            HOME,
+            keyboard()
+        )
+
+        return
+
+    if text.startswith("/catalog"):
+
+        await show_catalog(chat_id)
+
+        return
+
+    if text.startswith("/numbers"):
+
+        await show_numbers(
+            chat_id,
+            0
+        )
+
+        return
+
+    if text.startswith("/comprar"):
+
+        parts = text.split()
+
+        if len(parts) != 3:
+
+            await send(
+                chat_id,
+                "Formato: <code>/comprar PAIS PLANO</code>"
+            )
+
+            return
+
+        await purchase(
+            chat_id,
+            user["id"],
+            parts[1].upper(),
+            parts[2]
+        )
+
+        return
+
+    if text.startswith("/detalhe"):
+
+        parts = text.split(
+            maxsplit=1
+        )
+
+        if len(parts) != 2:
+
+            await send(
+                chat_id,
+                "Formato: <code>/detalhe ID</code>"
+            )
+
+            return
+
+        await provider_read(
+            chat_id,
+            "detail",
+            parts[1]
+        )
+
+        return
+
+    if text.startswith("/sms"):
+
+        parts = text.split(
+            maxsplit=1
+        )
+
+        if len(parts) != 2:
+
+            await send(
+                chat_id,
+                "Formato: <code>/sms ID</code>"
+            )
+
+            return
+
+        await provider_read(
+            chat_id,
+            "sms",
+            parts[1]
+        )
+
+        return
+
+    if text.startswith("/renovar"):
+
+        parts = text.split(
+            maxsplit=1
+        )
+
+        if len(parts) != 2:
+
+            await send(
+                chat_id,
+                "Formato: <code>/renovar ID</code>"
+            )
+
+            return
+
+        await renew_number(
+            chat_id,
+            parts[1]
+        )
+
+        return
+
+    await send(
+        chat_id,
+        "Use os botões abaixo ou envie /menu.",
+        keyboard()
+    )
+
+
+async def show_catalog(
+    chat_id,
+    message_id=None
+):
+
+    try:
+
+        data = await provider.catalog()
+
+        text = (
+            "🌍 <b>CATÁLOGO VNUMBR</b>\n\n"
+            "<pre>"
+            + escape_html(
+                compact(data)
+            )
+            + "</pre>\n\n"
+            "Consulte os códigos e planos disponíveis "
+            "antes de comprar."
+        )
+
+        buttons = [
+            [
+                {
+                    "text": "⬅️ Menu",
+                    "callback_data": "home"
+                }
+            ]
+        ]
+
+        if message_id:
+
+            await edit(
+                chat_id,
+                message_id,
+                text,
+                buttons
+            )
+
+        else:
+
+            await send(
+                chat_id,
+                text,
+                buttons
+            )
+
+    except VNumbrError as error:
+
+        await send(
+            chat_id,
+            escape_html(error),
+            keyboard()
+        )
+
+
+async def show_numbers(
+    chat_id,
+    offset=0,
+    message_id=None
+):
+
+    try:
+
+        data = await provider.list_numbers(
+            limit=20,
+            offset=offset
+        )
+
+        text = (
+            "📞 <b>SEUS NÚMEROS</b>\n\n"
+            "<pre>"
+            + escape_html(
+                compact(data)
+            )
+            + "</pre>"
+        )
+
+        buttons = [
+
+            [
+                {
+                    "text": "🔄 Atualizar",
+                    "callback_data": f"numbers:{offset}"
+                }
+            ],
+
+            [
+                {
+                    "text": "⬅️ Menu",
+                    "callback_data": "home"
+                }
+            ]
+
+        ]
+
+        if offset >= 20:
+
+            buttons.insert(
+                0,
+                [
+                    {
+                        "text": "◀️ Anterior",
+                        "callback_data": (
+                            f"numbers:{max(0, offset - 20)}"
+                        )
+                    }
+                ]
+            )
+
+        if message_id:
+
+            await edit(
+                chat_id,
+                message_id,
+                text,
+                buttons
+            )
+
+        else:
+
+            await send(
+                chat_id,
+                text,
+                buttons
+            )
+
+    except VNumbrError as error:
+
+        await send(
+            chat_id,
+            escape_html(error),
+            keyboard()
+        )
+
+
+async def provider_read(
+    chat_id,
+    kind,
+    number_id
+):
+
+    try:
+
+        if kind == "detail":
+
+            result = await provider.number_detail(
+                number_id
+            )
+
+            title = "DETALHES DO NÚMERO"
+
+        else:
+
+            result = await provider.number_sms(
+                number_id
+            )
+
+            title = "SMS RECEBIDOS"
+
+        await send(
+            chat_id,
+
+            f"📄 <b>{title}</b>\n\n"
+            f"<pre>{escape_html(compact(result, 3000))}</pre>",
+
+            keyboard()
+        )
+
+    except VNumbrError as error:
+
+        await send(
+            chat_id,
+            escape_html(error),
+            keyboard()
+        )
+
+
+async def renew_number(
+    chat_id,
+    number_id
+):
+
+    idem = (
+        f"renew-{number_id}-"
+        f"{secrets.token_hex(6)}"
+    )
+
+    try:
+
+        result = await provider.renew(
+            number_id,
+            idem
+        )
+
+        await send(
+            chat_id,
+
+            "🔄 <b>Solicitação de renovação enviada</b>\n\n"
+            f"Referência: <code>{idem}</code>\n\n"
+            f"<pre>{escape_html(compact(result, 2500))}</pre>"
+        )
+
+    except VNumbrError as error:
+
+        await send(
+            chat_id,
+            escape_html(error)
+        )
+
+
+async def purchase(
+    chat_id,
+    telegram_id,
+    country_code,
+    option
+):
+
+    reference = (
+        f"nx-{telegram_id}-"
+        f"{secrets.token_hex(6)}"
+    )
+
+    try:
+
+        result = await provider.buy_number(
+            country_code,
+            option,
+            reference
+        )
+
+        provider_id = find_value(
+            result,
+            {
+                "id",
+                "numberid",
+                "number_id",
+                "orderid",
+                "order_id"
+            }
+        )
+
+        save_purchase(
+            telegram_id,
+            reference,
+            provider_id,
+            json.dumps(
+                result,
+                ensure_ascii=False
+            )
+        )
+
+        await send(
+            chat_id,
+
+            "✅ <b>Solicitação enviada à VNumbr</b>\n\n"
+            f"Referência: <code>{reference}</code>\n\n"
+            "Resposta da API:\n"
+            f"<pre>{escape_html(compact(result, 2500))}</pre>\n\n"
+            "A compra é descontada diretamente da carteira VNumbr."
+        )
+
+    except VNumbrError as error:
+
+        await send(
+            chat_id,
+            "❌ Compra não concluída:\n"
+            + escape_html(error)
+        )
+
+
+async def on_callback(query):
+
+    callback_id = query["id"]
+
+    message = query.get(
+        "message",
+        {}
+    )
+
+    chat_id = (
+        message.get("chat", {}).get("id")
+    )
+
+    message_id = message.get(
+        "message_id"
+    )
+
+    user_id = query.get(
+        "from", {}
+    ).get("id")
+
+    data = query.get(
+        "data",
+        ""
+    )
+
+    await answer_callback(
+        callback_id
+    )
+
+    if not chat_id:
+        return
+
+    if data == "home":
+
+        await edit(
+            chat_id,
+            message_id,
+            HOME,
+            keyboard()
+        )
+
+    elif data == "catalog":
+
+        await show_catalog(
+            chat_id,
+            message_id
+        )
+
+    elif data.startswith("numbers:"):
+
+        offset = int(
+            data.split(":")[1]
+        )
+
+        await show_numbers(
+            chat_id,
+            offset,
+            message_id
+        )
+
+    elif data == "orders":
+
+        rows = purchases_for(
+            user_id
+        )
+
+        if not rows:
+
+            await edit(
+                chat_id,
+                message_id,
+
+                "🧾 <b>MEUS PEDIDOS</b>\n\n"
+                "Você ainda não possui pedidos registrados.",
+
+                [
+                    [
+                        {
+                            "text": "⬅️ Menu",
+                            "callback_data": "home"
+                        }
+                    ]
+                ]
+            )
+
+            return
+
+        body = "\n".join(
+
+            f"• <code>{row['client_reference']}</code>"
+
+            for row in rows
+        )
+
+        await edit(
+            chat_id,
+            message_id,
+
+            "🧾 <b>MEUS PEDIDOS</b>\n\n"
+            + body,
+
+            [
+                [
+                    {
+                        "text": "⬅️ Menu",
+                        "callback_data": "home"
+                    }
+                ]
+            ]
+        )
+
+    elif data == "help":
+
+        await edit(
+            chat_id,
+            message_id,
+
+            "ℹ️ <b>AJUDA NUMBERX</b>\n\n"
+            "Comandos disponíveis:\n\n"
+            "/catalog — consultar catálogo\n"
+            "/numbers — listar números\n"
+            "/comprar US month — comprar número\n"
+            "/detalhe ID — consultar detalhes\n"
+            "/sms ID — consultar SMS\n"
+            "/renovar ID — renovar número\n\n"
+            "A compra utiliza o saldo da carteira VNumbr.",
+
+            [
+                [
+                    {
+                        "text": "⬅️ Menu",
+                        "callback_data": "home"
+                    }
+                ]
+            ]
+        )
+
+
+@app.get("/admin/status")
+async def admin_status():
+
+    return {
+        "service": "NUMBERX",
+        "status": "online"
+    }
