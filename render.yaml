@@ -1,9 +1,8 @@
-
 services:
   - type: web
-    name: numberx-test-bot
+    name: numberx-bot
     runtime: python
-    plan: free
+    plan: starter
 
     buildCommand: pip install -r requirements.txt
 
@@ -11,12 +10,23 @@ services:
 
     healthCheckPath: /
 
+    disk:
+      name: numberx-data
+      mountPath: /var/data
+      sizeGB: 1
+
     envVars:
       - key: TELEGRAM_BOT_TOKEN
+        sync: false
+
+      - key: VNUMBR_API_KEY
+        sync: false
+
+      - key: PUBLIC_URL
         sync: false
 
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
 
-      - key: VNUMBR_API_KEY
-        sync: false
+      - key: DB_PATH
+        value: /var/data/numberx.db
